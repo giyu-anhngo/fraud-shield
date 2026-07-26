@@ -20,7 +20,8 @@ The goal of the project is to demonstrate event-driven microservices and the rel
 - **Dead-letter topic** + retries for poison-message handling
 - **Resilience** — circuit breaker, timeout, and fallback (Resilience4j)
 - **API Gateway** with JWT authentication and rate limiting
-- **Observability** — distributed tracing with correlation IDs
+- **Observability** — distributed tracing (OpenTelemetry: trace/span IDs across HTTP **and** Kafka) + metrics (Prometheus + Grafana)
+- **Saga orchestration** (self-implemented) — a persistent state machine with compensation for a multi-step remediation flow
 - **Testing** — integration tests with Testcontainers and contract tests
 
 ## Architecture
@@ -34,15 +35,20 @@ flowchart LR
     K -. transactions .-> FS[Fraud Scoring]
     FS -. fraud-decisions .-> K
     K -. fraud-decisions .-> NT[Notification]
-    GW -->|GET /cases| FR[Fraud Report]
+    GW -->|GET /cases · PATCH /cases| FR[Fraud Report]
     FS -->|Feign + circuit breaker| TX
     K -. fraud-decisions .-> FR
     FR --> MG[(MongoDB)]
+
+    FR -. CONFIRMED_FRAUD .-> RM[Remediation Service]
+    RM --> RPG[(PostgreSQL)]
+    RM -->|freeze / unfreeze| TX
+    RM -. notify .-> K
 ```
 
-*Solid arrows are synchronous calls (REST / Feign); dashed arrows are asynchronous Kafka events.*
+*Solid arrows are synchronous calls (REST / Feign); dashed arrows are asynchronous Kafka events. The Remediation Service runs a self-implemented saga — `freeze → reverse → notify` with compensation — and is the only component that acts on, rather than just observes, the system.*
 
-**Flow:** a payment enters through the gateway, is recorded by the Transaction Service (and published to Kafka via the outbox), scored by Fraud Scoring, and the decision fans out to Fraud Report (a searchable case for analysts) and Notification (an alert to the customer).
+**Flow:** a payment enters through the gateway, is recorded by the Transaction Service (and published to Kafka via the outbox), scored by Fraud Scoring, and the decision fans out to Fraud Report (a searchable case for analysts) and Notification (an alert to the customer). When an analyst confirms fraud on a case (`CONFIRMED_FRAUD`), the Remediation Service runs a saga to act on it — `freeze account → reverse settlement → notify customer`, with compensation if a step fails.
 
 ### Services
 
@@ -53,6 +59,7 @@ flowchart LR
 | Fraud Scoring | Applies rules, idempotent, emits decisions | PostgreSQL |
 | Fraud Report | CQRS read model, serves analyst queries | MongoDB |
 | Notification | Sends/logs alerts | — |
+| Remediation | Saga orchestrator: acts on confirmed fraud (freeze / reverse / notify) | PostgreSQL |
 
 ### Kafka topics
 
@@ -61,6 +68,7 @@ flowchart LR
 | `transactions` | `accountId` | Incoming payments |
 | `fraud-decisions` | `transactionId` | Scoring verdicts |
 | `transactions.DLT` | `accountId` | Failed messages (dead-letter) |
+| `saga-commands` / `saga-replies` | `sagaId` | Remediation saga command/reply (async stage) |
 
 ## Tech stack
 
@@ -69,7 +77,8 @@ flowchart LR
 - **Data:** PostgreSQL (write), MongoDB (read), Flyway (migrations)
 - **Spring Cloud:** Gateway, OpenFeign
 - **Resilience:** Resilience4j
-- **Observability:** Micrometer Tracing + Zipkin
+- **Observability:** OpenTelemetry (trace/span IDs across HTTP + Kafka) · Prometheus + Grafana (metrics)
+- **Saga:** self-implemented orchestration (persistent state machine, compensation)
 - **Testing:** JUnit, Testcontainers
 - **Infrastructure:** Docker Compose
 
@@ -87,17 +96,16 @@ flowchart LR
 fraud-shield/
 ├── docker-compose.yml
 ├── README.md
-├── CLAUDE.md
 ├── docs/
 │   ├── business-overview.md
 │   ├── architecture.md
-│   ├── build-plan.md
 │   └── adr/
 ├── api-gateway/
 ├── transaction-service/
 ├── fraud-scoring-service/
 ├── fraud-report-service/
-└── notification-service/
+├── notification-service/
+└── remediation-service/
 ```
 
 ## Getting started
@@ -105,7 +113,7 @@ fraud-shield/
 **Prerequisites:** Docker + Docker Compose, JDK 21.
 
 ```bash
-# 1. Start infrastructure (Postgres, MongoDB, Kafka, Zipkin)
+# 1. Start infrastructure (Postgres, MongoDB, Kafka; plus Prometheus + Grafana for metrics)
 docker-compose up -d
 
 # 2. Build all services
@@ -138,18 +146,20 @@ pip install pre-commit && pre-commit install
 
 - [`docs/business-overview.md`](docs/business-overview.md) — the domain, actors, rules, and the false-positive/false-negative trade-off
 - [`docs/architecture.md`](docs/architecture.md) — services, data models, event schemas, endpoints
-- [`docs/adr/`](docs/adr/) — architecture decision records (ADR 0001 KRaft, 0002 direct-publish-before-outbox)
+- [`docs/adr/`](docs/adr/) — architecture decision records (ADR 0001 KRaft, 0002 direct-publish-before-outbox, 0003 self-implemented saga)
 
 ## Roadmap
 
-- [x] **Week 1** — Repo, Docker Compose (Postgres + Kafka), Transaction Service intake ✅
-- [ ] **Week 2** — Kafka backbone: publish + consume, Fraud Scoring with simple rules
-- [ ] **Week 3** — Reliability: outbox, idempotency, dead-letter topic
-- [ ] **Week 4** — CQRS read side: Fraud Report (MongoDB) + Notification
-- [ ] **Week 5** — API Gateway (JWT + rate limit), Feign + circuit breaker
-- [ ] **Week 6** — Observability, Testcontainers tests, docs polish
+- [x] **Phase 1** — Repo, Docker Compose (Postgres + Kafka), Transaction Service intake ✅
+- [ ] **Phase 2** — Kafka backbone: Fraud Scoring consumes `transactions`, simple rules, emits `fraud-decisions`
+- [ ] **Phase 3** — Reliability: outbox + relay, idempotent consumer, dead-letter topic
+- [ ] **Phase 3.5** — Observability: OpenTelemetry (trace/span across HTTP + Kafka) + Prometheus/Grafana
+- [ ] **Phase 4** — CQRS read side: Fraud Report (MongoDB) + Notification; case lifecycle
+- [ ] **Phase 5** — API Gateway (JWT + rate limit), Feign + circuit breaker
+- [ ] **Phase 6** — Testcontainers integration tests, contract test, docs polish
+- [ ] **Phase 7** — Self-implemented saga orchestration (7a sync → 7b async): `CONFIRMED_FRAUD → freeze → reverse → notify` with compensation
 
-**Possible next steps:** choreographed saga for multi-step actions, service discovery / config server, Kubernetes deployment, ML-based scoring.
+**Possible next steps:** service discovery / config server, Kubernetes deployment, ML-based scoring.
 
 ## License
 

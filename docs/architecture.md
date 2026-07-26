@@ -1,12 +1,14 @@
 # FraudShield — Technical Architecture (Detailed Design)
 
-*The implementable design: services, data models, events, endpoints, ports, and repo layout. Pairs with `fraudshield-business-overview.md` (what & why) and the 6-week build plan (when).*
+*The implementable design: services, data models, events, endpoints, ports, and repo layout. Pairs with `business-overview.md` (what & why) and the phased build plan (when).*
 
 ---
 
 ## 1. System overview
 
 FraudShield is an **event-driven microservices** system. Payments enter through a gateway, are recorded by the Transaction Service, and flow through **Apache Kafka** to a Fraud Scoring service that decides whether each one is suspicious. Decisions fan out over Kafka to a Fraud Report read model (for analysts) and a Notification service (for alerts).
+
+The pipeline described above only **observes**. When an analyst confirms fraud on a case (`CONFIRMED_FRAUD`), a separate **Remediation Service** **acts** on the system: it runs a self-implemented **saga** — `freeze account → reverse settlement → notify customer`, with compensation on failure — coordinated by a persistent state machine.
 
 Communication is **synchronous** (REST/Feign) where a caller needs an immediate answer, and **asynchronous** (Kafka events) for everything that should be decoupled and resilient.
 
@@ -18,11 +20,14 @@ Communication is **synchronous** (REST/Feign) where a caller needs an immediate 
 |---------|----------------|-------|------|----------|
 | **API Gateway** | Single entry point: routing, JWT auth, rate limiting | Spring Cloud Gateway | 8080 | — |
 | **Transaction Service** | Records payments (source of truth), owns account data, publishes events via outbox | Spring Boot, JPA | 8081 | PostgreSQL |
-| **Fraud Scoring** | Consumes transactions, applies rules, idempotent, emits decisions | Spring Boot, Spring Kafka | 8082 | PostgreSQL (own DB) |
+| **Fraud Scoring** | Consumes transactions, applies rules, idempotent, emits decisions | Spring Boot, Spring Kafka | 8082 | PostgreSQL |
 | **Fraud Report** | Consumes decisions, builds the read model, serves analyst queries (CQRS read side) | Spring Boot, Spring Data Mongo | 8083 | MongoDB |
 | **Notification** | Consumes decisions, sends/logs alerts | Spring Boot, Spring Kafka | 8084 | — |
+| **Remediation** | Self-implemented saga orchestrator: on `CONFIRMED_FRAUD`, drives `freeze → reverse → notify` with compensation; owns the persistent saga state machine | Spring Boot, Spring Kafka | 8085 | PostgreSQL |
 
-> Account data lives in the Transaction Service for the MVP (avoids a sixth service). Fraud Scoring reads it via a synchronous Feign call — that call is where the circuit breaker goes.
+> Account data is **owned by the Transaction Service** (no separate account service): it is the source of truth for both payments and accounts. Fraud Scoring reads it via a synchronous Feign call — that call is where the circuit breaker goes. The Remediation saga's `freeze`/`unfreeze` steps also act on accounts, and therefore also call the Transaction Service.
+
+> The Remediation Service is a **dedicated orchestrator**, deliberately kept separate from Fraud Report — Fraud Report is the CQRS **read** side, and hosting a write/orchestration component there would blur the CQRS boundary. See ADR 0003.
 
 ---
 
@@ -30,8 +35,9 @@ Communication is **synchronous** (REST/Feign) where a caller needs an immediate 
 
 **Synchronous (REST / Feign — caller waits):**
 - Client → Gateway → Transaction Service (`POST /transactions`)
-- Client (analyst) → Gateway → Fraud Report (`GET /cases`)
+- Client (analyst) → Gateway → Fraud Report (`GET /cases`, `PATCH /cases/{id}`)
 - Fraud Scoring → Transaction Service (`GET /accounts/{id}`) via **Feign + Resilience4j circuit breaker**
+- Remediation → Transaction Service (`POST /accounts/{id}/freeze` · `/unfreeze`) — the saga's freeze step and its compensation (synchronous in stage 7a)
 
 **Asynchronous (Kafka events — fire and forget):**
 - Transaction Service → `transactions` topic
@@ -39,6 +45,12 @@ Communication is **synchronous** (REST/Feign) where a caller needs an immediate 
 - Fraud Report consumes `fraud-decisions`
 - Notification consumes `fraud-decisions`
 - Failed messages → `transactions.DLT`
+
+**Remediation saga:** triggered when a case becomes `CONFIRMED_FRAUD`.
+- **7a (sync):** the orchestrator calls each step via **synchronous REST** (`freeze`/`unfreeze` on Transaction Service, reverse, notify), blocking and catching failures in place.
+- **7b (async):** the orchestrator emits **command** events and waits for **reply** events over Kafka (`saga-commands` / `saga-replies`), correlated by `sagaId`; commands go out via the outbox and every step is idempotent.
+
+> **Open question (decide in Phase 7):** how does the `CONFIRMED_FRAUD` transition in Fraud Report *start* the saga in the Remediation Service? Options: Fraud Report emits a `case-events` event that Remediation consumes (event-driven, decoupled) vs. a direct REST call (simpler, coupled). Not yet decided.
 
 ---
 
@@ -49,8 +61,10 @@ Communication is **synchronous** (REST/Feign) where a caller needs an immediate 
 | `transactions` | `accountId` | Transaction Service | Fraud Scoring |
 | `fraud-decisions` | `transactionId` | Fraud Scoring | Fraud Report, Notification |
 | `transactions.DLT` | `accountId` | Fraud Scoring (on repeated failure) | (manual inspection) |
+| `saga-commands` | `sagaId` | Remediation (orchestrator) | step services (Transaction, …) |
+| `saga-replies` | `sagaId` | step services | Remediation (orchestrator) |
 
-> Keying `transactions` by `accountId` keeps all of one account's events in the same partition, so they stay **ordered** — important for velocity and impossible-travel rules.
+> Keying `transactions` by `accountId` keeps all of one account's events in the same partition, so they stay **ordered** — important for velocity and impossible-travel rules. The saga topics are keyed by `sagaId` so each saga's commands/replies stay correlated and ordered.
 
 **TransactionEvent** (value on `transactions`):
 ```json
@@ -92,7 +106,7 @@ Communication is **synchronous** (REST/Feign) where a caller needs an immediate 
 - **transactions**: `id`, `account_id`, `amount`, `currency`, `country`, `merchant_id`, `merchant_category`, `channel`, `device_id`, `ip`, `occurred_at`, `created_at`
 - **outbox**: `id`, `aggregate_id`, `event_type`, `payload` (JSON), `created_at`, `published` (boolean) — the outbox row is written in the **same transaction** as the payment
 
-### Fraud Scoring (PostgreSQL — its own database)
+### Fraud Scoring (PostgreSQL)
 - **processed_events**: `event_id` (unique), `transaction_id`, `processed_at` — the idempotency / dedup table
 - **fraud_decisions** (optional local copy): `transaction_id` (unique), `risk_score`, `decision`, `triggered_rules`, `decided_at`
 
@@ -102,6 +116,11 @@ Communication is **synchronous** (REST/Feign) where a caller needs an immediate 
 
 ### Notification
 - No database for the MVP (log alerts; optionally add a `sent_alerts` table later)
+
+### Remediation (PostgreSQL)
+- **saga_instance**: `saga_id`, `saga_type` (`FRAUD_REMEDIATION`), `correlation_id` (caseId), `current_step` (`FREEZE_ACCOUNT | REVERSE_SETTLEMENT | NOTIFY_CUSTOMER | COMPLETED`), `status` (`RUNNING | COMPENSATING | COMPLETED | FAILED`), `payload` (JSON), `created_at`, `updated_at`
+- **saga_step_log**: `id`, `saga_id`, `step`, `state` (`STARTED | DONE | COMPENSATED`), `at` — per-step audit; lets recovery know which steps to compensate
+- The state is **persistent** so the orchestrator survives crashes: on restart it re-reads `RUNNING`/`COMPENSATING` sagas and continues.
 
 ---
 
@@ -131,11 +150,14 @@ A transaction is `SUSPICIOUS` if its combined `riskScore` crosses a configurable
 - `POST /transactions` — record a payment, save + write outbox
 - `GET /transactions/{id}`
 - `GET /accounts/{id}` — used by Fraud Scoring via Feign
+- `POST /accounts/{id}/freeze` · `POST /accounts/{id}/unfreeze` — called by the Remediation saga (freeze step + its compensation)
 
 **Fraud Report**
 - `GET /cases` — list/search (filters: `status`, `accountId`)
 - `GET /cases/{id}`
-- `PATCH /cases/{id}` — analyst sets status (review/resolve)
+- `PATCH /cases/{id}` — analyst sets status (review/resolve); a `CONFIRMED_FRAUD` transition triggers the Remediation saga
+
+**Remediation** — no public REST; started by the `CONFIRMED_FRAUD` transition, drives the saga, exposes `/actuator/health` only.
 
 **Fraud Scoring / Notification** — no public REST; Kafka consumers + `/actuator/health` only.
 
@@ -144,19 +166,19 @@ A transaction is `SUSPICIOUS` if its combined `riskScore` crosses a configurable
 ## 8. Repository structure (mono-repo)
 
 ```
-fraudshield/
+fraud-shield/
 ├── docker-compose.yml
 ├── README.md
 ├── docs/
 │   ├── business-overview.md
-│   ├── build-plan.md
 │   ├── architecture.md
-│   └── adr/                 # one file per decision (Kafka, CQRS, outbox, JWT, idempotency)
+│   └── adr/                 # one file per decision (KRaft, outbox, saga, …)
 ├── api-gateway/
 ├── transaction-service/
 ├── fraud-scoring-service/
 ├── fraud-report-service/
 ├── notification-service/
+├── remediation-service/     # saga orchestrator
 └── common-events/           # optional shared event DTOs
 ```
 
@@ -171,7 +193,9 @@ fraudshield/
 | postgres | 5432 | Transaction + Fraud Scoring databases |
 | mongodb | 27017 | Fraud Report read model |
 | kafka | 9092 | Event log (run in KRaft mode — no Zookeeper needed) |
-| zipkin | 9411 | Distributed tracing (added Week 6) |
+| otel-collector | 4317 | OpenTelemetry collector — receives traces (Phase 3.5) |
+| prometheus | 9090 | Metrics scraping (Phase 3.5) |
+| grafana | 3000 | Metrics dashboards (Phase 3.5) |
 | api-gateway | 8080 | |
 | transaction-service | 8081 | |
 | fraud-scoring-service | 8082 | |
@@ -187,8 +211,9 @@ fraudshield/
 - **Spring Cloud**: Gateway, OpenFeign (use the Spring Cloud release train that matches your Boot version)
 - **Resilience4j** — circuit breaker, retry, timeout
 - **Flyway** — database migrations
-- **Micrometer Tracing + Zipkin** — tracing (Week 6)
-- **Testcontainers** — integration tests (Week 6)
+- **OpenTelemetry** (Micrometer Tracing bridge) — trace/span IDs propagated across HTTP and Kafka headers (Phase 3.5)
+- **Prometheus + Grafana** — metrics via Actuator → Micrometer (Phase 3.5)
+- **Testcontainers** — integration tests (Phase 6)
 - Optional: Lombok, MapStruct
 - **Build:** Maven or Gradle
 
