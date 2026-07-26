@@ -31,3 +31,10 @@ target/
 
 # Local environment overrides (secrets)
 .env
+
+# Superpowers workflow artifacts (plans, specs, progress) — local only, not project docs
+.superpowers/
+docs/superpowers/
+
+# Claude Code project context — local working notes (learning/interview strategy), not public project docs
+CLAUDE.md
